@@ -1,0 +1,69 @@
+name: ポータルのテスト
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ポータル品質ゲート
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PORTAL_EVIDENCE_DIR: test-results/quality/evidence/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - run: npm install --ignore-scripts --no-package-lock
+      - run: npx playwright install --with-deps chromium
+      - name: 既存テスト
+        id: baseline
+        continue-on-error: true
+        run: npm test
+      - name: 結合テスト
+        id: integration
+        shell: bash
+        run: |
+          mkdir -p test-results/quality
+          set +e
+          npm run test:integration -- --reporter=json --outputFile=test-results/quality/integration.json 2>&1 | tee test-results/quality/integration.log
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+      - name: システムテスト
+        id: system
+        shell: bash
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_NAME: test-results/quality/system.json
+        run: |
+          set +e
+          npm run test:system -- --reporter=json 2>&1 | tee test-results/quality/system.log
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+      - name: 集計とGO／NO-GO
+        if: always() && steps.integration.outputs.exit_code != '' && steps.system.outputs.exit_code != ''
+        shell: bash
+        env:
+          INTEGRATION_EXIT: ${{ steps.integration.outputs.exit_code }}
+          SYSTEM_EXIT: ${{ steps.system.outputs.exit_code }}
+          BASELINE_RESULT: ${{ steps.baseline.outcome }}
+        run: |
+          set +e
+          node scripts/quality-gate.mjs integration test-results/quality/integration.json "$INTEGRATION_EXIT" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          integration=${PIPESTATUS[0]}
+          node scripts/quality-gate.mjs system test-results/quality/system.json "$SYSTEM_EXIT" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          system=${PIPESTATUS[0]}
+          test "$integration" -eq 0 && test "$system" -eq 0 && test "$BASELINE_RESULT" = success &&
+            test -s test-results/quality/integration.log && test -s test-results/quality/system.log
+      - name: テスト証跡を保存
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: portal-test-evidence
+          path: |
+            test-results/quality/
+          if-no-files-found: warn
+          retention-days: 7
